@@ -5,7 +5,7 @@ use YahnisElsts\PluginUpdateChecker\v5\PucFactory;
  * Plugin Name: WeRocket Agent
  * Plugin URI: https://werocket.com
  * Description: Agent sécurisé pour l'audit de maintenance et les mises à jour à distance ! Authentification par signature Ed25519 (clé publique) — plus de secret partagé.
- * Version: 3.7.0
+ * Version: 3.8.0
  * Author: Romain
  * License: GPL v2 or later
  */
@@ -205,6 +205,24 @@ class WeRocket_Agent {
             array(
                 'methods'             => 'POST',
                 'callback'            => array( $this, 'handle_deactivate_plugin_request' ),
+                'permission_callback' => '__return_true',
+                'args'                => array_merge( $this->get_default_args(), array(
+                    // Pas de sanitize_callback : la valeur est signée telle quelle par le backend.
+                    'plugin_path' => array(
+                        'required' => true,
+                        'type'     => 'string',
+                    ),
+                )),
+            )
+        );
+
+        // 10. Activation d'un plugin déjà installé (Action)
+        register_rest_route(
+            $this->namespace,
+            '/activate-plugin',
+            array(
+                'methods'             => 'POST',
+                'callback'            => array( $this, 'handle_activate_plugin_request' ),
                 'permission_callback' => '__return_true',
                 'args'                => array_merge( $this->get_default_args(), array(
                     // Pas de sanitize_callback : la valeur est signée telle quelle par le backend.
@@ -685,6 +703,66 @@ class WeRocket_Agent {
         return rest_ensure_response( array(
             'success' => true,
             'message' => 'Plugin désactivé',
+            'plugin'  => $plugin_path,
+        ));
+    }
+
+    // 10. Activation d'un plugin déjà installé (inverse de /deactivate-plugin)
+    public function handle_activate_plugin_request( WP_REST_Request $request ) {
+        // Lu AVANT l'authentification : fait partie du message signé.
+        $plugin_path = (string) $request->get_param( 'plugin_path' ); // ex: "akismet/akismet.php"
+
+        $auth = $this->authenticate_request( $request, $plugin_path );
+        if ( is_wp_error( $auth ) ) return $auth;
+
+        // Validation stricte du format : dossier/fichier.php, sans traversal
+        if ( ! preg_match( '#^[a-zA-Z0-9_\-]+/[a-zA-Z0-9_\-]+\.php$#', $plugin_path ) ) {
+            return new WP_Error( 'plugin_path_invalid', 'Chemin de plugin invalide.', array( 'status' => 400 ) );
+        }
+
+        require_once ABSPATH . 'wp-admin/includes/plugin.php';
+
+        if ( ! file_exists( WP_PLUGIN_DIR . '/' . $plugin_path ) ) {
+            return new WP_Error( 'plugin_not_found', 'Le plugin spécifié est introuvable.', array( 'status' => 404 ) );
+        }
+
+        if ( is_plugin_active( $plugin_path ) ) {
+            return rest_ensure_response( array(
+                'success' => true,
+                'message' => 'Plugin déjà actif',
+                'plugin'  => $plugin_path,
+            ));
+        }
+
+        // Activation sur le site courant uniquement (pas d'activation réseau en multisite).
+        // activate_plugin() vérifie lui-même les prérequis (version WP/PHP) et, depuis WP 6.5,
+        // les dépendances déclarées (Requires Plugins). Les hooks d'activation s'exécutent.
+        $result = activate_plugin( $plugin_path );
+
+        if ( is_wp_error( $result ) ) {
+            // 'unexpected_output' : le plugin a bien été activé mais a affiché du texte pendant
+            // l'activation (cas fréquent et bénin : espaces, notices PHP).
+            if ( 'unexpected_output' === $result->get_error_code() && is_plugin_active( $plugin_path ) ) {
+                $this->log_event( 'plugin_activated:' . $plugin_path, $this->get_client_ip() );
+                return rest_ensure_response( array(
+                    'success' => true,
+                    'message' => 'Plugin activé (avec sortie inattendue pendant l\'activation)',
+                    'plugin'  => $plugin_path,
+                    'warning' => 'unexpected_output',
+                ));
+            }
+            return new WP_Error( 'activate_failed', $result->get_error_message(), array( 'status' => 500, 'wp_error_code' => $result->get_error_code() ) );
+        }
+
+        if ( ! is_plugin_active( $plugin_path ) ) {
+            return new WP_Error( 'activate_failed', 'L\'activation du plugin a échoué.', array( 'status' => 500 ) );
+        }
+
+        $this->log_event( 'plugin_activated:' . $plugin_path, $this->get_client_ip() );
+
+        return rest_ensure_response( array(
+            'success' => true,
+            'message' => 'Plugin activé',
             'plugin'  => $plugin_path,
         ));
     }
