@@ -5,7 +5,7 @@ use YahnisElsts\PluginUpdateChecker\v5\PucFactory;
  * Plugin Name: WeRocket Agent
  * Plugin URI: https://werocket.com
  * Description: Agent sécurisé pour l'audit de maintenance et les mises à jour à distance ! Authentification par signature Ed25519 (clé publique) — plus de secret partagé.
- * Version: 3.6.0
+ * Version: 3.7.0
  * Author: Romain
  * License: GPL v2 or later
  */
@@ -187,6 +187,24 @@ class WeRocket_Agent {
             array(
                 'methods'             => 'POST',
                 'callback'            => array( $this, 'handle_delete_plugin_request' ),
+                'permission_callback' => '__return_true',
+                'args'                => array_merge( $this->get_default_args(), array(
+                    // Pas de sanitize_callback : la valeur est signée telle quelle par le backend.
+                    'plugin_path' => array(
+                        'required' => true,
+                        'type'     => 'string',
+                    ),
+                )),
+            )
+        );
+
+        // 9. Désactivation d'un plugin (Action)
+        register_rest_route(
+            $this->namespace,
+            '/deactivate-plugin',
+            array(
+                'methods'             => 'POST',
+                'callback'            => array( $this, 'handle_deactivate_plugin_request' ),
                 'permission_callback' => '__return_true',
                 'args'                => array_merge( $this->get_default_args(), array(
                     // Pas de sanitize_callback : la valeur est signée telle quelle par le backend.
@@ -617,6 +635,56 @@ class WeRocket_Agent {
         return rest_ensure_response( array(
             'success' => true,
             'message' => 'Plugin supprimé',
+            'plugin'  => $plugin_path,
+        ));
+    }
+
+    // 9. Désactivation d'un plugin (les fichiers restent en place)
+    public function handle_deactivate_plugin_request( WP_REST_Request $request ) {
+        // Lu AVANT l'authentification : fait partie du message signé.
+        $plugin_path = (string) $request->get_param( 'plugin_path' ); // ex: "akismet/akismet.php"
+
+        $auth = $this->authenticate_request( $request, $plugin_path );
+        if ( is_wp_error( $auth ) ) return $auth;
+
+        // Validation stricte du format : dossier/fichier.php, sans traversal
+        if ( ! preg_match( '#^[a-zA-Z0-9_\-]+/[a-zA-Z0-9_\-]+\.php$#', $plugin_path ) ) {
+            return new WP_Error( 'plugin_path_invalid', 'Chemin de plugin invalide.', array( 'status' => 400 ) );
+        }
+
+        // Garde-fou : l'agent ne peut pas se désactiver lui-même
+        if ( $plugin_path === plugin_basename( __FILE__ ) ) {
+            return new WP_Error( 'plugin_self', 'Impossible de désactiver l\'agent WeRocket lui-même.', array( 'status' => 400 ) );
+        }
+
+        require_once ABSPATH . 'wp-admin/includes/plugin.php';
+
+        if ( ! file_exists( WP_PLUGIN_DIR . '/' . $plugin_path ) ) {
+            return new WP_Error( 'plugin_not_found', 'Le plugin spécifié est introuvable.', array( 'status' => 404 ) );
+        }
+
+        // is_plugin_active() couvre aussi l'activation réseau en multisite.
+        if ( ! is_plugin_active( $plugin_path ) ) {
+            return rest_ensure_response( array(
+                'success' => true,
+                'message' => 'Plugin déjà inactif',
+                'plugin'  => $plugin_path,
+            ));
+        }
+
+        // silent = false : les hooks de désactivation du plugin s'exécutent (nettoyage crons, etc.).
+        // network_wide = null : désactive là où il est actif (site ou réseau).
+        deactivate_plugins( $plugin_path );
+
+        if ( is_plugin_active( $plugin_path ) ) {
+            return new WP_Error( 'deactivate_failed', 'La désactivation du plugin a échoué.', array( 'status' => 500 ) );
+        }
+
+        $this->log_event( 'plugin_deactivated:' . $plugin_path, $this->get_client_ip() );
+
+        return rest_ensure_response( array(
+            'success' => true,
+            'message' => 'Plugin désactivé',
             'plugin'  => $plugin_path,
         ));
     }
