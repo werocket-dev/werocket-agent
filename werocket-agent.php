@@ -5,7 +5,7 @@ use YahnisElsts\PluginUpdateChecker\v5\PucFactory;
  * Plugin Name: WeRocket Agent
  * Plugin URI: https://werocket.com
  * Description: Agent sécurisé pour l'audit de maintenance et les mises à jour à distance ! Authentification par signature Ed25519 (clé publique) — plus de secret partagé.
- * Version: 3.8.0
+ * Version: 3.9.0
  * Author: Romain
  * License: GPL v2 or later
  */
@@ -451,9 +451,9 @@ class WeRocket_Agent {
         $was_active = is_plugin_active( $plugin_path );
 
         // Force le recalcul du cache de mises à jour AVANT de lancer l'upgrade — sinon
-        // Plugin_Upgrader::upgrade() peut ne rien trouver dans un cache périmé/vide et
-        // renvoyer null ("déjà à jour") sans jamais avoir réellement téléchargé la nouvelle
-        // version. Le delete_site_transient() est nécessaire en plus de wp_update_plugins() :
+        // bulk_upgrade() peut ne rien trouver dans un cache périmé/vide et répondre
+        // « déjà à jour » sans jamais avoir réellement téléchargé la nouvelle version.
+        // Le delete_site_transient() est nécessaire en plus de wp_update_plugins() :
         // ce dernier ne revérifie que les plugins hébergés sur WordPress.org — les plugins à
         // updater personnalisé (header "Update URI:", ex. Headspin) en sont exclus depuis WP
         // 5.8, donc sans supprimer le transient d'abord, leur propre checker ne se relance pas.
@@ -463,34 +463,116 @@ class WeRocket_Agent {
         }
         wp_update_plugins();
 
-        // Lancement de la mise à jour silencieuse
-        $skin     = new Automatic_Upgrader_Skin();
+        // Même appel que le bouton « Mettre à jour » de la page Extensions (wp_ajax_update_plugin) :
+        // le plugin reste actif et le site passe en maintenance pendant le remplacement des fichiers.
+        // Surtout pas upgrade() : hors cron, il désactive le plugin, et les extensions qui en dépendent
+        // tournent alors sans lui.
+        $skin     = new WP_Ajax_Upgrader_Skin();
         $upgrader = new Plugin_Upgrader( $skin );
-        $result   = $upgrader->upgrade( $plugin_path );
 
-        // Analyse du résultat
-        if ( is_wp_error( $result ) ) {
-            return new WP_Error( 'upgrade_failed', $result->get_error_message(), array( 'status' => 500 ) );
+        // Refuse, avant de toucher aux fichiers en place, une version qui demande un PHP ou un WordPress plus
+        // récent que ceux du site : le plugin restant actif, elle ferait tomber le site. bulk_upgrade() ne le
+        // vérifie que depuis WP 6.3 ; on lit donc aussi l'annonce de mise à jour, puis l'en-tête du zip.
+        $updates = get_site_transient( 'update_plugins' );
+        $offer   = isset( $updates->response[ $plugin_path ] ) ? (object) $updates->response[ $plugin_path ] : new stdClass();
+        if ( ! empty( $offer->requires_php ) && ! is_php_version_compatible( $offer->requires_php ) ) {
+            return new WP_Error( 'incompatible_version', sprintf( 'La nouvelle version demande PHP %s, le site est en PHP %s : rien n\'a été modifié.', $offer->requires_php, PHP_VERSION ), array( 'status' => 409 ) );
+        }
+        if ( ! empty( $offer->requires ) && ! is_wp_version_compatible( $offer->requires ) ) {
+            return new WP_Error( 'incompatible_version', sprintf( 'La nouvelle version demande WordPress %s, le site est en %s : rien n\'a été modifié.', $offer->requires, get_bloginfo( 'version' ) ), array( 'status' => 409 ) );
+        }
+        add_filter( 'upgrader_source_selection', array( $upgrader, 'check_package' ) );
+
+        // PHP interrompu en plein remplacement (mémoire, délai, erreur fatale) : bulk_upgrade() n'enlève pas la
+        // maintenance, et le site entier resterait en 503 pendant 10 minutes, agent compris.
+        // Un arrêt brutal du processus par l'hébergeur (SIGKILL) ne passe pas par ici.
+        $finished     = false;
+        $files_opened = false; // vrai dès que l'ancien dossier du plugin est retiré
+        $mark_opened  = function ( $removed ) use ( &$files_opened ) {
+            $files_opened = true;
+            return $removed;
+        };
+        add_filter( 'upgrader_clear_destination', $mark_opened, 1 );
+        register_shutdown_function( function () use ( &$finished, &$files_opened, $plugin_path ) {
+            if ( ! $finished ) {
+                $this->recover_interrupted_update( $plugin_path, $files_opened );
+            }
+        } );
+
+        $results  = $upgrader->bulk_upgrade( array( $plugin_path ) );
+        $finished = true;
+        remove_filter( 'upgrader_source_selection', array( $upgrader, 'check_package' ) );
+        remove_filter( 'upgrader_clear_destination', $mark_opened, 1 );
+        $result   = is_array( $results ) && isset( $results[ $plugin_path ] ) ? $results[ $plugin_path ] : false;
+
+        // Le résultat du plugin d'abord : un tableau = fichiers installés. Le skin ne sert qu'à détailler un échec,
+        // car WordPress peut y ajouter ensuite des erreurs sans rapport (téléchargement des traductions).
+        $errors = is_wp_error( $result ) ? $result : ( is_wp_error( $skin->result ) ? $skin->result : $skin->get_errors() );
+
+        if ( is_array( $result ) && ! empty( $result ) ) {
+            $response = rest_ensure_response( array(
+                'success' => true,
+                'message' => 'Mise à jour réussie',
+                'plugin'  => $plugin_path,
+            ) );
+        } elseif ( true === $result ) {
+            // Rien à installer d'après WordPress. Pas un succès : la plateforme relit le site et décide
+            // si le plugin est vraiment à jour ou si la mise à jour est toujours en attente.
+            $response = new WP_Error( 'no_update_found', 'WordPress ne trouve aucune mise à jour pour ce plugin.', array( 'status' => 409 ) );
+        } elseif ( $errors->get_error_code() ) {
+            // Le détail utile est souvent dans les données de l'erreur (ex. version de PHP demandée).
+            $detail   = $errors->get_error_data();
+            $message  = $errors->get_error_message() . ( is_string( $detail ) ? ' ' . $detail : '' );
+            $response = new WP_Error(
+                'upgrade_failed',
+                wp_strip_all_tags( $message ),
+                array( 'status' => 500, 'wp_error_code' => $errors->get_error_code() )
+            );
+        } else {
+            $response = new WP_Error( 'upgrade_failed', 'La mise à jour a échoué (système de fichiers inaccessible ?).', array( 'status' => 500 ) );
         }
 
-        if ( null === $result ) {
-            return rest_ensure_response( array( 'success' => true, 'message' => 'Déjà à jour', 'plugin' => $plugin_path ) );
-        }
-
-        if ( false === $result ) {
-            return new WP_Error( 'upgrade_failed', 'La mise à jour a échoué silencieusement.', array( 'status' => 500 ) );
-        }
-
-        // Réactivation si nécessaire (parfois WP désactive le plugin pendant l'update)
-        if ( $was_active && ! is_plugin_active( $plugin_path ) ) {
+        if ( is_wp_error( $result ) && $files_opened && ! method_exists( $upgrader, 'restore_temp_backup' ) ) {
+            // Avant WP 6.3, l'ancienne version n'est pas remise : le dossier est peut-être incomplet. Mieux vaut
+            // un plugin éteint qu'un site en erreur.
+            deactivate_plugins( $plugin_path, true );
+        } elseif ( $was_active && ! is_plugin_active( $plugin_path ) ) {
+            // Filet de sécurité, échec compris : la mise à jour ne désactive plus le plugin, mais autre chose a pu le faire.
             activate_plugin( $plugin_path );
         }
 
-        return rest_ensure_response( array(
-            'success' => true,
-            'message' => 'Mise à jour réussie',
-            'plugin'  => $plugin_path
-        ));
+        return $response;
+    }
+
+    // Appelée à l'arrêt de PHP si bulk_upgrade() n'est pas allé au bout. La maintenance encore posée prouve que
+    // l'opération était en cours : on remet l'ancienne version si ses fichiers ont été retirés, puis on rouvre le
+    // site. Sans maintenance, l'installation était finie : on ne touche à rien.
+    // Restauration faite ici : restore_temp_backup() n'accepte de plugin en paramètre que depuis WP 6.6.
+    private function recover_interrupted_update( $plugin_path, $files_opened ) {
+        global $wp_filesystem;
+
+        $maintenance_file = ABSPATH . '.maintenance';
+        if ( ! file_exists( $maintenance_file ) ) return;
+
+        try {
+            // Fichiers intacts : ne rien restaurer, une sauvegarde présente daterait d'une opération précédente.
+            if ( $files_opened || ! file_exists( WP_PLUGIN_DIR . '/' . $plugin_path ) ) {
+                $slug     = dirname( $plugin_path );
+                $backup   = $wp_filesystem->wp_content_dir() . 'upgrade-temp-backup/plugins/' . $slug;
+                $dest     = $wp_filesystem->wp_plugins_dir() . $slug;
+                $restored = false;
+                if ( $wp_filesystem->is_dir( $backup ) ) { // WP 6.3 et plus
+                    $wp_filesystem->delete( $dest, true );
+                    $restored = true === move_dir( $backup, $dest, true );
+                }
+                if ( ! $restored ) {
+                    deactivate_plugins( $plugin_path, true ); // dossier incomplet : plugin éteint, site en ligne
+                }
+            }
+        } finally {
+            @unlink( $maintenance_file );
+        }
+        $this->log_event( 'update_interrupted:' . $plugin_path, $this->get_client_ip() );
     }
 
     // 3. La mise à jour du core WordPress
